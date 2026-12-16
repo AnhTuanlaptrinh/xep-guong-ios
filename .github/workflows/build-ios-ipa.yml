@@ -1,0 +1,176 @@
+name: Xếp Gương — Build iOS IPA
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: 'Tạo bản phát hành GitHub Releases kèm file Xep-Guong-v1.0.ipa'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-ios-ipa:
+    name: Biên dịch Xếp Gương (.ipa arm64) trên macOS
+    runs-on: macos-latest
+
+    steps:
+      - name: Tải mã nguồn
+        uses: actions/checkout@v4
+
+      - name: Cài đặt Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Cài đặt thư viện npm
+        run: npm ci
+
+      - name: Chạy kiểm thử tự động (Vitest)
+        run: npx vitest run
+
+      - name: Tạo bộ icon và splash iOS chuẩn Apple
+        run: node scripts/generate_ios_icons.mjs
+
+      - name: Biên dịch ứng dụng web (Vite + TypeScript)
+        run: npm run build
+
+      - name: Đồng bộ Capacitor iOS và CocoaPods
+        run: |
+          npx cap sync ios
+          if [ ! -d "ios/App/App.xcworkspace" ]; then
+            cd ios/App && pod install
+          fi
+
+      - name: Biên dịch nhị phân iOS arm64 và đóng gói Xep-Guong-v1.0.ipa
+        env:
+          IOS_P12_BASE64: ${{ secrets.IOS_P12_BASE64 }}
+          IOS_P12_PASSWORD: ${{ secrets.IOS_P12_PASSWORD }}
+          IOS_MOBILEPROVISION_BASE64: ${{ secrets.IOS_MOBILEPROVISION_BASE64 }}
+          IOS_TEAM_ID: ${{ secrets.IOS_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-ios build
+
+          if [ -n "${IOS_P12_BASE64:-}" ] && [ -n "${IOS_MOBILEPROVISION_BASE64:-}" ] && [ -n "${IOS_TEAM_ID:-}" ]; then
+            echo "Phát hiện chứng chỉ Apple — tiến hành biên dịch và ký IPA chính thức..."
+            KEYCHAIN_PATH="$RUNNER_TEMP/build.keychain-db"
+            KEYCHAIN_PASS="$(openssl rand -hex 16)"
+            P12_PATH="$RUNNER_TEMP/cert.p12"
+            PROV_PATH="$RUNNER_TEMP/profile.mobileprovision"
+
+            echo "$IOS_P12_BASE64" | base64 --decode > "$P12_PATH"
+            echo "$IOS_MOBILEPROVISION_BASE64" | base64 --decode > "$PROV_PATH"
+
+            security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security import "$P12_PATH" -k "$KEYCHAIN_PATH" -P "${IOS_P12_PASSWORD:-}" -T /usr/bin/codesign
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security list-keychains -d user -s "$KEYCHAIN_PATH"
+
+            PROV_UUID=$(/usr/libexec/PlistBuddy -c 'Print :UUID' /dev/stdin <<< "$(security cms -D -i "$PROV_PATH")")
+            PROV_NAME=$(/usr/libexec/PlistBuddy -c 'Print :Name' /dev/stdin <<< "$(security cms -D -i "$PROV_PATH")")
+            mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+            cp "$PROV_PATH" "$HOME/Library/MobileDevice/Provisioning Profiles/${PROV_UUID}.mobileprovision"
+
+            xcodebuild \
+              -workspace ios/App/App.xcworkspace \
+              -scheme App \
+              -configuration Release \
+              -sdk iphoneos \
+              -archivePath build/App.xcarchive \
+              DEVELOPMENT_TEAM="$IOS_TEAM_ID" \
+              PROVISIONING_PROFILE_SPECIFIER="$PROV_UUID" \
+              clean archive
+
+            cat > build/ExportOptions.plist <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key>
+            <string>development</string>
+            <key>teamID</key>
+            <string>${IOS_TEAM_ID}</string>
+            <key>signingStyle</key>
+            <string>manual</string>
+            <key>provisioningProfiles</key>
+            <dict>
+              <key>com.daokinhmau.puzzle</key>
+              <string>${PROV_NAME}</string>
+            </dict>
+          </dict>
+          </plist>
+          EOF
+
+            xcodebuild -exportArchive \
+              -archivePath build/App.xcarchive \
+              -exportOptionsPlist build/ExportOptions.plist \
+              -exportPath build/export
+
+            cp build/export/*.ipa release-ios/Xep-Guong-v1.0.ipa
+          else
+            echo "Không có secrets chứng chỉ Apple — xuất bản IPA arm64 ad-hoc chuẩn cho Sideloadly / AltStore / TrollStore..."
+            xcodebuild \
+              -workspace ios/App/App.xcworkspace \
+              -scheme App \
+              -configuration Release \
+              -sdk iphoneos \
+              -derivedDataPath build/ios-derived \
+              DEVELOPMENT_TEAM="" \
+              CODE_SIGN_IDENTITY="" \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGNING_ALLOWED=NO \
+              AD_HOC_CODE_SIGNING_ALLOWED=YES \
+              clean build
+
+            mkdir -p build/Payload
+            rm -rf build/Payload/App.app
+            cp -R build/ios-derived/Build/Products/Release-iphoneos/App.app build/Payload/App.app
+
+            if [ -d build/Payload/App.app/Frameworks ]; then
+              find build/Payload/App.app/Frameworks -maxdepth 1 \( -name "*.framework" -o -name "*.dylib" \) -exec codesign --force --sign - --timestamp=none {} \;
+            fi
+            codesign --force --sign - --timestamp=none build/Payload/App.app
+
+            file build/Payload/App.app/App
+            file build/Payload/App.app/App | grep -E "Mach-O.*arm64"
+
+            (cd build && zip -qr ../release-ios/Xep-Guong-v1.0.ipa Payload)
+          fi
+
+          shasum -a 256 release-ios/Xep-Guong-v1.0.ipa | tee release-ios/Xep-Guong-v1.0.ipa.sha256
+          ls -lh release-ios/Xep-Guong-v1.0.ipa
+
+      - name: Lưu file Xep-Guong-v1.0.ipa vào GitHub Actions Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Xep-Guong-v1.0-iOS-IPA
+          path: release-ios/
+          retention-days: 90
+
+      - name: Phát hành Xep-Guong-v1.0.ipa lên GitHub Releases
+        if: github.ref_type == 'tag' || github.event_name == 'push' || inputs.create_release == true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || 'v1.0.0-ios' }}
+          name: Xếp Gương iOS (${{ github.ref_type == 'tag' && github.ref_name || 'v1.0.0-ios' }})
+          body: |
+            Bản cài đặt iOS `.ipa` (kiến trúc `arm64` biên dịch trực tiếp bằng Xcode trên macOS) cho game **Xếp Gương**.
+
+            - Tải tệp `Xep-Guong-v1.0.ipa` bên dưới.
+            - Cài lên iPhone cá nhân qua **Sideloadly**, **AltStore**, **SideStore** hoặc **TrollStore** (xem hướng dẫn trong `docs/HUONG-DAN-CAI-IPA-IOS.md`).
+          files: |
+            release-ios/Xep-Guong-v1.0.ipa
+            release-ios/Xep-Guong-v1.0.ipa.sha256

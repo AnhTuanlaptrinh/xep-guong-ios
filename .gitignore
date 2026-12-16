@@ -1,0 +1,28 @@
+node_modules/
+dist/
+build/
+release-ios/
+release/*.apk
+*.ipa
+*.log
+.DS_Store
+
+# Capacitor synced web copies (re-generated via npm run build && npx cap sync)
+ios/App/Pods/
+ios/App/build/
+ios/App/App/public/
+android/app/src/main/assets/public/
+android/app/src/main/assets/capacitor.config.json
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+
+# Private signing keys & secrets
+*.keystore
+*.jks
+*.p12
+*.mobileprovision
+keystore.properties
+.env
+.env.*
