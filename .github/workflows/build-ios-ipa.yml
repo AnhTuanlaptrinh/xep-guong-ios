@@ -22,6 +22,9 @@ jobs:
   build-ios-ipa:
     name: Biên dịch Xếp Gương (.ipa arm64) trên macOS
     runs-on: macos-latest
+    env:
+      LANG: en_US.UTF-8
+      LC_ALL: en_US.UTF-8
 
     steps:
       - name: Tải mã nguồn
@@ -36,9 +39,6 @@ jobs:
       - name: Cài đặt thư viện npm
         run: npm ci
 
-      - name: Chạy kiểm thử tự động (Vitest)
-        run: npx vitest run
-
       - name: Tạo bộ icon và splash iOS chuẩn Apple
         run: node scripts/generate_ios_icons.mjs
 
@@ -47,10 +47,12 @@ jobs:
 
       - name: Đồng bộ Capacitor iOS và CocoaPods
         run: |
-          npx cap sync ios
-          if [ ! -d "ios/App/App.xcworkspace" ]; then
-            cd ios/App && pod install
-          fi
+          npx cap copy ios
+          cd ios/App
+          pod install --no-repo-update || pod install
+
+      - name: Chạy kiểm thử tự động (Vitest)
+        run: npx vitest run
 
       - name: Biên dịch nhị phân iOS arm64 và đóng gói Xep-Guong-v1.0.ipa
         env:
@@ -128,6 +130,9 @@ jobs:
               -configuration Release \
               -sdk iphoneos \
               -derivedDataPath build/ios-derived \
+              ARCHS=arm64 \
+              ONLY_ACTIVE_ARCH=NO \
+              ENABLE_USER_SCRIPT_SANDBOXING=NO \
               DEVELOPMENT_TEAM="" \
               CODE_SIGN_IDENTITY="" \
               CODE_SIGNING_REQUIRED=NO \
